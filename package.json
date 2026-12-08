@@ -1,0 +1,36 @@
+{
+  "name": "aikira",
+  "version": "0.1.0",
+  "description": "Edge-to-Worker Tamagotchi AI personal assistant for Raspberry Pi Zero 2 W (SSD1327 OLED + GPIO) and Telegram",
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "start": "node --max-old-space-size=128 dist/index.js",
+    "start:sim": "tsx src/index.ts",
+    "build": "esbuild src/index.ts --bundle --platform=node --format=esm --target=node22 --packages=external --outfile=dist/index.js",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "bake-assets": "tsx scripts/bake-assets.ts",
+    "eval": "tsx evals/runner.ts"
+  },
+  "dependencies": {
+    "@google/genai": "^1.0.0",
+    "dotenv": "^16.4.7",
+    "grammy": "^1.35.0",
+    "ws": "^8.18.0",
+    "zod": "^4.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/ws": "^8.5.14",
+    "esbuild": "^0.25.0",
+    "sharp": "^0.33.5",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.3",
+    "vitest": "^3.0.5"
+  }
+}

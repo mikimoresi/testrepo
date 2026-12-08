@@ -1,0 +1,44 @@
+{
+  "models": {
+    "gemini-fast": {
+      "provider": "gemini",
+      "model": "gemini-2.5-flash-lite",
+      "effort": "low",
+      "priority": 100,
+      "enabled": true,
+      "apiKeyEnv": "GEMINI_API_KEY"
+    },
+    "claude-haiku": {
+      "provider": "anthropic",
+      "model": "claude-haiku-5-5",
+      "effort": "low",
+      "priority": 100,
+      "enabled": true,
+      "apiKeyEnv": "ANTHROPIC_API_KEY"
+    },
+    "openai-mini": {
+      "provider": "openai",
+      "model": "gpt-4.1-mini",
+      "effort": "low",
+      "priority": 80,
+      "enabled": true,
+      "apiKeyEnv": "OPENAI_API_KEY"
+    },
+    "openrouter-fallback": {
+      "provider": "openrouter",
+      "model": "google/gemini-2.5-flash",
+      "effort": "low",
+      "priority": 50,
+      "enabled": false,
+      "apiKeyEnv": "OPENROUTER_API_KEY"
+    },
+    "local-ollama": {
+      "provider": "ollama",
+      "model": "qwen2.5:3b",
+      "effort": "none",
+      "priority": 10,
+      "enabled": false,
+      "baseUrl": "http://127.0.0.1:11434"
+    }
+  }
+}
