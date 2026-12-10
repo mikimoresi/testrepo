@@ -14,7 +14,7 @@ import {
  * Micro-Kernel for composable, closed-loop Workflows and Capability Techniques.
  *
  * Core rule:
- * - Data (`userSettings`) declares WHAT techniques are available, in WHICH order,
+ * - Data (`userSettings`) declares WHAT adapters are available, in WHICH order,
  *   and WHAT messages to send per outcome.
  * - Code (`defineAction`) expresses WHEN and IF (normal `if/else`, `await`, `return`)
  *   using 5 tiny primitives: `run`, `perform`, `expect`, `withLock`, `confirm`/`notify`.
@@ -43,15 +43,41 @@ export function failure(outcome: string, detail: string): ActionResult {
 }
 
 // ---------------------------------------------------------------------------
-// Technique & Action definitions (identity helpers for clean TS inference)
+// Immutable Run Origin Metadata & Confirmation Request
 // ---------------------------------------------------------------------------
+
+export interface RunMeta {
+  /** Origin channel identifier (e.g. 'telegram' | 'cli' | 'scheduler' | 'test'). */
+  readonly channel: string;
+  /** Authenticated principal identifier (e.g. numeric Telegram user ID as string). */
+  readonly principalId: string;
+  /** Optional conversation/chat identifier used to bind confirmations and replies. */
+  readonly conversationId?: string;
+  /** Optional channel message ID for idempotency and audit correlation. */
+  readonly messageId?: string;
+  /** Original channel message text verbatim — NEVER synthesized or rewritten by an LLM. */
+  readonly rawMessage?: string;
+  /** Epoch milliseconds when the triggering request was received. */
+  readonly receivedAtMs: number;
+}
 
 export type ConfirmRisk = 'normal' | 'high';
 
 export interface ConfirmOptions {
-  /** 'normal' = standard confirmation (e.g. tap button); 'high' = step-up check (e.g. PIN/TOTP) */
+  /** 'normal' = standard confirmation (e.g. tap button); 'high' = step-up check (e.g. TOTP/PIN) */
   risk?: ConfirmRisk;
 }
+
+export interface ConfirmRequest {
+  question: string;
+  actionId: string;
+  risk: ConfirmRisk;
+  meta: RunMeta;
+}
+
+// ---------------------------------------------------------------------------
+// Technique & Action definitions (identity helpers for clean TS inference)
+// ---------------------------------------------------------------------------
 
 export interface TechniqueContext {
   readonly signal: AbortSignal;
@@ -63,6 +89,8 @@ export interface Technique<TConfig = unknown, TInput = unknown> {
   id: string;
   capability: string;
   description: string;
+  /** Mark `'real'` on adapters with external hardware/network side effects (guarded by ALLOW_REAL_HARDWARE). */
+  sideEffects?: 'real';
   configSchema: z.ZodType<TConfig>;
   execute(ctx: TechniqueContext, input: TInput, config: TConfig): Promise<ActionResult>;
 }
@@ -77,6 +105,8 @@ export interface Action<TInput = void> {
   label?: string;
   /** Internal helper actions can be called via `run()`/`ctx.run()`, but are hidden from LLM `toolSchemas()` and `listActions()`. */
   internal?: boolean;
+  /** Capabilities that must have at least one active binding at startup (fail-fast). */
+  requires?: readonly string[];
   outcomes: readonly string[];
   inputSchema?: z.ZodType<TInput>;
   timeoutMs?: number;
@@ -117,6 +147,8 @@ export interface ToolSchema {
 export interface WorkflowContext {
   readonly actionId: string;
   readonly signal: AbortSignal;
+  /** Frozen origin metadata propagated unchanged through child `run()` and `expect()` calls. */
+  readonly meta: RunMeta;
   run(action: Action<void>): Promise<ActionResult>;
   run<TInput>(action: Action<TInput>, input: TInput): Promise<ActionResult>;
   perform(capability: string, input?: unknown): Promise<ActionResult>;
@@ -148,7 +180,9 @@ export interface WorkflowRuntimeOptions {
   actions: readonly AnyAction[];
   settings: unknown;
   bus: TypedEventBus<EdgeEvents>;
-  confirm?: (question: string, actionId: string, risk: ConfirmRisk) => Promise<boolean>;
+  /** Must be true to allow techniques flagged `sideEffects: 'real'`. Defaults to false. */
+  allowRealSideEffects?: boolean;
+  confirm?: (request: ConfirmRequest) => Promise<boolean>;
 }
 
 function sleep(ms: number, signal: AbortSignal): Promise<void> {
@@ -181,16 +215,14 @@ export class WorkflowRuntime {
   private readonly actionsById = new Map<string, AnyAction>();
   private readonly settings: WorkflowSettings;
   private readonly bus: TypedEventBus<EdgeEvents>;
-  private readonly confirmPort: (
-    question: string,
-    actionId: string,
-    risk: ConfirmRisk,
-  ) => Promise<boolean>;
+  private readonly confirmPort: (request: ConfirmRequest) => Promise<boolean>;
   private readonly locks = new Map<string, { rootRunId: string; actionId: string }>();
 
   constructor(options: WorkflowRuntimeOptions) {
     this.settings = workflowSettingsSchema.parse(options.settings);
-    this.bindings = resolveBindings(options.techniques, this.settings);
+    this.bindings = resolveBindings(options.techniques, this.settings, {
+      allowRealSideEffects: options.allowRealSideEffects ?? false,
+    });
     validateMessages(options.actions, this.settings);
     this.bus = options.bus;
     // Safe default: without an explicit HITL confirmation port, confirmations deny.
@@ -200,7 +232,19 @@ export class WorkflowRuntime {
       if (this.actionsById.has(action.id)) {
         throw new Error(`Duplicate action ID "${action.id}"`);
       }
+      this.assertRequiredCapabilities(action);
       this.actionsById.set(action.id, action);
+    }
+  }
+
+  private assertRequiredCapabilities(action: AnyAction): void {
+    for (const capability of action.requires ?? []) {
+      const bound = this.bindings.get(capability);
+      if (!bound || bound.length === 0) {
+        throw new Error(
+          `Action "${action.id}" requires capability "${capability}", which has no active technique bound`,
+        );
+      }
     }
   }
 
@@ -257,7 +301,7 @@ export class WorkflowRuntime {
     return schemas;
   }
 
-  async run(actionId: string, input?: unknown): Promise<RunReport> {
+  async run(actionId: string, input: unknown, meta: RunMeta): Promise<RunReport> {
     const action = this.actionsById.get(actionId);
     if (!action) {
       return {
@@ -267,6 +311,7 @@ export class WorkflowRuntime {
     }
 
     const rootRunId = randomUUID();
+    const frozenMeta = Object.freeze({ ...meta });
     const journal: JournalEntry[] = [];
     const startedAt = Date.now();
     const controller = new AbortController();
@@ -280,6 +325,7 @@ export class WorkflowRuntime {
     const result = await this.executeAction(
       action,
       input,
+      frozenMeta,
       rootRunId,
       0,
       controller.signal,
@@ -299,11 +345,24 @@ export class WorkflowRuntime {
   private async executeAction(
     action: AnyAction,
     rawInput: unknown,
+    meta: RunMeta,
     rootRunId: string,
     depth: number,
     parentSignal: AbortSignal,
     journal: JournalEntry[],
   ): Promise<ActionResult> {
+    if (parentSignal.aborted) {
+      return failure('timeout', `Action "${action.id}" timed out or was aborted`);
+    }
+
+    if (!this.actionsById.has(action.id)) {
+      try {
+        this.assertRequiredCapabilities(action);
+      } catch (error) {
+        return failure('error', error instanceof Error ? error.message : String(error));
+      }
+    }
+
     let validatedInput = rawInput;
     if (action.inputSchema) {
       const parsed = action.inputSchema.safeParse(rawInput);
@@ -319,7 +378,11 @@ export class WorkflowRuntime {
       ? AbortSignal.any([parentSignal, timeoutSignal])
       : parentSignal;
 
-    const ctx = this.createContext(action, rootRunId, depth, signal, journal);
+    if (signal.aborted) {
+      return failure('timeout', `Action "${action.id}" timed out or was aborted`);
+    }
+
+    const ctx = this.createContext(action, meta, rootRunId, depth, signal, journal);
 
     let abortReject: (() => void) | undefined;
     const abortPromise = new Promise<ActionResult>((resolve) => {
@@ -359,6 +422,7 @@ export class WorkflowRuntime {
 
   private createContext(
     action: AnyAction,
+    meta: RunMeta,
     rootRunId: string,
     depth: number,
     signal: AbortSignal,
@@ -376,7 +440,12 @@ export class WorkflowRuntime {
 
     const confirm = async (question: string, options?: ConfirmOptions): Promise<boolean> => {
       if (signal.aborted) return false;
-      const approved = await this.confirmPort(question, action.id, options?.risk ?? 'normal');
+      const approved = await this.confirmPort({
+        question,
+        actionId: action.id,
+        risk: options?.risk ?? 'normal',
+        meta,
+      });
       // Guard against a late "yes" arriving after timeout/abort so stale high-risk commands never run.
       return approved && !signal.aborted;
     };
@@ -420,11 +489,13 @@ export class WorkflowRuntime {
     const ctx: WorkflowContext = {
       actionId: action.id,
       signal,
+      meta,
 
       run: (<TInput>(childAction: Action<TInput>, input?: TInput) =>
         this.executeAction(
           childAction as AnyAction,
           input,
+          meta,
           rootRunId,
           depth + 1,
           signal,
@@ -446,6 +517,7 @@ export class WorkflowRuntime {
           const res = await this.executeAction(
             childAction as AnyAction,
             options.input,
+            meta,
             rootRunId,
             depth + 1,
             signal,

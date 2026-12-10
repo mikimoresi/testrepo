@@ -1,168 +1,62 @@
 // @ts-check
 /**
  * ============================================================================
- * MICRO-KERNEL: conversione 1-a-1 di `configAbstractionIdea.example.js`
+ * AIKIRA MICRO-KERNEL — Scale-to-Zero Live Architecture Example
  * ============================================================================
  *
- * REGOLA D'ORO:
- *   I DATI (Parte 1) dicono COSA hai in casa, in CHE ORDINE provarlo e COSA dire.
- *   IL CODICE (Parte 2 e 3) dice COME parlare all'hardware e QUANDO/SE ramificare
- *   con normali `if / await / return` (zero mini-linguaggi in JSON!).
+ * REGOLA D'ORO (ADR-003, ADR-004, ADR-005):
+ *   I DATI (`config/aikira.example.json`) dicono COSA hai in casa, in CHE ORDINE
+ *   provarlo, quali VERIFICHE INDIPENDENTI eseguire e COSA notificare.
+ *   IL CODICE (Tecniche + Azioni) dice COME parlare agli adattatori e QUANDO/SE
+ *   ramificare con normali `if / await / return` (zero mini-linguaggi in JSON!).
  *
- * Mappa 1-a-1 con `configAbstractionIdea.example.js`:
- * ┌────────────────────────────────────────────┬──────────────────────────────────────────────┐
- * │ configAbstractionIdea.example.js           │ configMicrokernelIdea.example.js             │
- * ├────────────────────────────────────────────┼──────────────────────────────────────────────┤
- * │ techniques_config.GPIO.pins                │ userSettings.techniques.gpio                 │
- * │ techniques_config.X.actions.Y.param        │ userSettings.capabilities[cap].override.X    │
- * │ actions_config.Y.ssh.default: true         │ userSettings.capabilities[cap].order         │
- * │ fallback_actions / required_actions_fb     │ userSettings.messages[action][outcome]       │
- * │ actions.X.techniques.T.description         │ defineTechnique({ id, capability, ... })     │
- * │ returns: { on, off }                       │ outcomes: ['on', 'off'] + messages           │
- * │ required_actions { expect, interval, ... } │ await ctx.expect(action, 'idle', { ... })    │
- * │ success_check_actions                      │ await ctx.expect(...) dopo ctx.perform(...)  │
- * │ requiresConfirmation: true                 │ await ctx.confirm('...', { risk })           │
- * │ user_projects.workflows.release            │ projects[*].release + releaseProject         │
- * └────────────────────────────────────────────┴──────────────────────────────────────────────┘
- *
- * Nota: in produzione Parte 2 e 3 vivono dentro `src/packs/homelab/`;
- * qui sono nello stesso file solo per poterle confrontare affiancate alla tua bozza.
- * Questo file è anche ESEGUITO e verificato in CI da `tests/runtime/workflow.example.test.ts`!
+ * Questo file è ESEGUITO e verificato in CI da `tests/runtime/workflow.example.test.ts`
+ * contro 9 scenari end-to-end (con fake timers sui tempi reali di `aikira.example.json`).
  */
 
 import { z } from 'zod';
+import rawSettings from './aikira.example.json' with { type: 'json' };
+import { parseDirectPrompt } from '../src/runtime/direct-prompt.js';
 import {
   defineAction,
   defineTechnique,
   failure,
   success,
 } from '../src/runtime/workflow.js';
+import { parseAikiraSettings } from '../src/workflows/settings.js';
 
 // ============================================================================
-// PARTE 1 — userSettings: SOLO DATI (configurazione utente, zero logica!)
+// PARTE 1 — Dati validati da `config/aikira.example.json` (single source of truth)
 // ============================================================================
 
-export const userSettings = {
-  // 1a. COSA hai in casa (dichiarato UNA volta sola per tecnica).
-  //     Una tecnica non elencata qui è automaticamente disattivata.
-  techniques: {
-    gpio: { powerPin: 17, ledPin: 27, pulseMs: 400 },
-    smart_plug: { brand: 'shelly', host: '192.0.2.20', onAboveWatts: 15 },
-    ssh_command: { host: 'homelab.lan', user: 'agent' },
-    agy_acp: { host: 'homelab.lan', user: 'agent', model: 'gemini-4-hydrogen', effort: 'medium' },
-    telegram: { chatId: 'TELEGRAM_CHAT_ID' },
-    email: { to: 'you@example.com' },
-    // Nota: `wake_on_lan` e `whatsapp` non sono elencati qui -> non verranno mai usati.
-  },
-
-  // 1b. COME lo usi: ordine esplicito (array = deterministico!) + override per capability.
-  //     Se la prima tecnica fallisce, il Micro-Kernel prova automaticamente la seconda.
-  capabilities: {
-    'machine.state': {
-      order: ['gpio', 'smart_plug', 'ssh_command'],
-    },
-    'machine.load': {
-      order: ['ssh_command'],
-    },
-    'power.on': {
-      order: ['gpio', 'smart_plug'],
-    },
-    'power.off': {
-      // Prima spegnimento pulito via SSH; GPIO solo come ultima risorsa e con impulso 300ms
-      order: ['ssh_command', 'gpio'],
-      override: {
-        gpio: { pulseMs: 300 },
-        ssh_command: { command: 'sudo shutdown -h now' },
-      },
-    },
-    'agent.run': {
-      order: ['agy_acp'],
-    },
-    'message.send': {
-      // Se Telegram è giù, il failover passa automaticamente ad Email!
-      order: ['telegram', 'email'],
-    },
-  },
-
-  // 1c. COSA dire all'utente per ogni azione e per ogni esito specifico.
-  //     Validato all'avvio dal Micro-Kernel: un typo nel nome azione o esito blocca il boot!
-  messages: {
-    wakeMainMachine: {
-      on: 'Homelab acceso e pronto',
-      already_on: 'Homelab era già acceso',
-      timeout: 'Non riesco ad accendere homelab: {detail}',
-    },
-    shutdownMainMachine: {
-      off: 'Homelab spento correttamente',
-      already_off: 'Homelab era già spento',
-      busy: 'Homelab sta lavorando, non lo spengo ({detail})',
-      cancelled: 'Spegnimento annullato',
-      timeout: 'Non riesco a spegnere homelab: {detail}',
-    },
-    releaseProject: {
-      released: 'Rilascio di {project} completato ({prUrl})',
-      cancelled: 'Rilascio di {project} annullato ({detail})',
-      error: 'Rilascio di {project} fallito: {detail}',
-    },
-    askServer: {
-      answered: '{summary}',
-      cancelled: 'Richiesta sul server annullata ({detail})',
-      error: 'Errore dal server: {detail}',
-    },
-  },
-
-  // 1d. Workspace root & Progetti: dati letti dal pack (il Micro-Kernel ignora le chiavi extra).
-  workspaceRoot: '/srv/workspace',
-  projects: {
-    // Esempio A — progetto multi-cartella rilasciato da un agente (`agy acp`) seguendo il runbook
-    'demo-suite': {
-      name: 'Demo Suite',
-      description: 'Multi-repo forecast platform (web app + companion crawler worker)',
-      cwd: '/srv/workspace/demo-suite',
-      addDirs: ['/srv/workspace/demo-crawler'],
-      release: {
-        kind: /** @type {'agent'} */ ('agent'),
-        basePrompt: 'Release Demo Suite following .agents/doc_driven_dev/procedures/release.md',
-        // Whitelist chiusa di estensioni consentite (niente keyword fragili: l'LLM sceglie dall'enum!)
-        allowedExtras: {
-          crawler: 'and also release the companion crawler worker',
-        },
-        shutdownAfter: true,
-      },
-    },
-    // Esempio B — progetto semplice rilasciato con comandi shell deterministici (0 token LLM)
-    'demo-app': {
-      name: 'Demo Web App',
-      description: 'Example single-repo app on homelab',
-      cwd: '/srv/workspace/demo-app',
-      addDirs: [],
-      release: {
-        kind: /** @type {'shell'} */ ('shell'),
-        testCmd: 'npm test',
-        publishCmd: 'npm run release',
-        shutdownAfter: true,
-      },
-    },
-  },
-};
+export const userSettings = parseAikiraSettings(rawSettings);
 
 // ============================================================================
-// SOLO PER LA DEMO/TEST: stato finto di homelab + coda messaggi inviati
+// STATO SIMULATO (solo per demo/test live — in produzione sono chiamate reali)
 // ============================================================================
 
 export const simulatedHomelab = {
-  powered: false,
+  plugOn: false,
+  supportsEnergy: true,
+  osReachable: false,
+  pingReachable: false,
+  watts: 0,
   busy: false,
-  testsPass: true,
+  sshPoweroffExitCode: 255, // 255 = disconnect atteso dopo `sudo -n systemctl poweroff`; 1 = sudoers mancante
+  osDropsOnPoweroff: true,
+  jobExitCode: 0,
+  httpHealthy: true,
   telegramFail: false,
-  agentNeedsExec: false,
+  wolAvailable: true,
   lastAgentPrompt: '',
   lastAgentCwd: '',
+  lastJobArgv: /** @type {string[]} */ ([]),
+  powerCutCount: 0,
   sentMessages: /** @type {Array<{ via: string; text: string }>} */ ([]),
 };
 
 // ============================================================================
-// PARTE 2 — Tecniche (il COME concreto, foglia riutilizzabile)
+// PARTE 2 — Tecniche (adattatori tipizzati in-repo; nessun plugin loader)
 // ============================================================================
 
 const telegramSend = defineTechnique({
@@ -184,7 +78,7 @@ const emailSend = defineTechnique({
   id: 'email',
   capability: 'message.send',
   description: 'Invia un messaggio tramite Email (fallback)',
-  configSchema: z.object({ to: z.string().email() }),
+  configSchema: z.object({ to: z.email() }),
   async execute(_ctx, input) {
     const { text } = /** @type {{ text: string }} */ (input);
     simulatedHomelab.sentMessages.push({ via: 'email', text });
@@ -192,420 +86,553 @@ const emailSend = defineTechnique({
   },
 });
 
-const gpioMachineState = defineTechnique({
-  id: 'gpio',
-  capability: 'machine.state',
-  description: 'Legge lo stato elettrico dal pin PWR_LED via optoaccoppiatore',
-  configSchema: z.object({ ledPin: z.number().int() }),
-  async execute() {
-    return success(simulatedHomelab.powered ? 'on' : 'off');
-  },
-});
-
-const smartPlugMachineState = defineTechnique({
-  id: 'smart_plug',
-  capability: 'machine.state',
-  description: 'Legge il consumo in Watt dalla presa smart',
+const kasaPowerRead = defineTechnique({
+  id: 'kasa',
+  capability: 'power.read',
+  description: 'Legge stato e consumi (W, se supportato) dalla presa Tapo via python-kasa --json',
   configSchema: z.object({
-    brand: z.string(),
-    host: z.string(),
-    onAboveWatts: z.number().positive(),
+    host: z.string().min(1),
+    offBelowWatts: z.number().positive(),
   }),
-  async execute() {
-    return success(simulatedHomelab.powered ? 'on' : 'off');
+  async execute(_ctx, _input, config) {
+    if (!simulatedHomelab.plugOn) {
+      return success('off', {
+        plugOn: false,
+        ...(simulatedHomelab.supportsEnergy ? { watts: 0 } : {}),
+      });
+    }
+    if (simulatedHomelab.supportsEnergy) {
+      const isOff = simulatedHomelab.watts < config.offBelowWatts;
+      return success(isOff ? 'off' : 'on', {
+        plugOn: true,
+        watts: simulatedHomelab.watts,
+      });
+    }
+    // Modelli senza energy (es. Tapo P100): riporta stato relay senza campo `watts`
+    return success('on', { plugOn: true });
   },
 });
 
-const sshMachineState = defineTechnique({
-  id: 'ssh_command',
-  capability: 'machine.state',
-  description: 'Verifica la raggiungibilità via SSH',
-  configSchema: z.object({ host: z.string(), user: z.string() }),
-  async execute() {
-    return success(simulatedHomelab.powered ? 'on' : 'off');
-  },
-});
-
-const sshMachineLoad = defineTechnique({
-  id: 'ssh_command',
-  capability: 'machine.load',
-  description: 'Controlla via SSH se ci sono job o sessioni attive (idle-check)',
-  configSchema: z.object({ host: z.string(), user: z.string() }),
-  async execute() {
-    return simulatedHomelab.busy
-      ? success('busy', { reason: 'training job active' })
-      : success('idle');
-  },
-});
-
-const gpioPowerOn = defineTechnique({
-  id: 'gpio',
+const kasaPowerOn = defineTechnique({
+  id: 'kasa',
   capability: 'power.on',
-  description: 'Invia impulso GPIO al jumper PWR_SW tramite optoaccoppiatore',
+  description: 'Accende la presa Tapo (con BIOS "Restore on AC power loss = On")',
+  sideEffects: 'real',
   configSchema: z.object({
-    powerPin: z.number().int(),
-    pulseMs: z.number().int().min(50).max(2_000).default(400),
+    host: z.string().min(1),
+    offBelowWatts: z.number().positive(),
   }),
   async execute(ctx, _input, config) {
-    ctx.journal(`GPIO pin ${config.powerPin}: pulse ${config.pulseMs}ms`);
-    simulatedHomelab.powered = true;
-    return success('pulsed');
-  },
-});
-
-const smartPlugPowerOn = defineTechnique({
-  id: 'smart_plug',
-  capability: 'power.on',
-  description: 'Riattiva la presa smart (con BIOS "Restore on AC Power Loss")',
-  configSchema: z.object({ brand: z.string(), host: z.string() }),
-  async execute() {
-    simulatedHomelab.powered = true;
+    // Pitfall P1 (ADR-004): se la presa è già ON e il server è soft-off (< offBelowWatts),
+    // un comando `kasa on` non triggera il BIOS AC-restore -> fallisce così scatta il failover WoL.
+    if (simulatedHomelab.plugOn && simulatedHomelab.watts < config.offBelowWatts) {
+      ctx.journal(`kasa ${config.host}: plug already ON while host soft-off (${simulatedHomelab.watts}W)`);
+      return failure('error', 'plug already ON while server is soft-off; falling back to WoL');
+    }
+    ctx.journal(`kasa --host ${config.host} on`);
+    simulatedHomelab.plugOn = true;
+    simulatedHomelab.osReachable = true;
+    simulatedHomelab.pingReachable = true;
+    simulatedHomelab.watts = 45;
     return success('switched_on');
   },
 });
 
-const sshPowerOff = defineTechnique({
-  id: 'ssh_command',
-  capability: 'power.off',
-  description: 'Spegnimento pulito via SSH (esegue shutdown atomico sul server)',
+const wolPowerOn = defineTechnique({
+  id: 'wol',
+  capability: 'power.on',
+  description: 'Invia magic packet Wake-on-LAN come fallback',
+  sideEffects: 'real',
   configSchema: z.object({
-    host: z.string(),
-    user: z.string(),
-    command: z.string().default('sudo shutdown -h now'),
+    mac: z.string().min(1),
+    broadcast: z.string().min(1),
   }),
   async execute(ctx, _input, config) {
-    ctx.journal(`SSH ${config.user}@${config.host}: ${config.command}`);
-    simulatedHomelab.powered = false;
-    return success('shutdown_sent');
+    if (!simulatedHomelab.wolAvailable) {
+      return failure('error', 'WoL unreachable');
+    }
+    ctx.journal(`wol magic packet -> ${config.mac} (${config.broadcast})`);
+    simulatedHomelab.osReachable = true;
+    simulatedHomelab.pingReachable = true;
+    simulatedHomelab.watts = 45;
+    return success('wol_sent');
   },
 });
 
-const gpioPowerOff = defineTechnique({
-  id: 'gpio',
-  capability: 'power.off',
-  description: 'Impulso GPIO su PWR_SW (solo ultima risorsa se SSH non risponde)',
+const kasaPowerCut = defineTechnique({
+  id: 'kasa',
+  capability: 'power.cut',
+  description: 'Toglie corrente dalla presa Tapo (SOLO dopo verifica OS spento)',
+  sideEffects: 'real',
   configSchema: z.object({
-    powerPin: z.number().int(),
-    pulseMs: z.number().int().min(50).max(2_000).default(400),
+    host: z.string().min(1),
+    offBelowWatts: z.number().positive(),
   }),
   async execute(ctx, _input, config) {
-    ctx.journal(`GPIO fallback pin ${config.powerPin}: pulse ${config.pulseMs}ms`);
-    simulatedHomelab.powered = false;
-    return success('pulsed');
+    ctx.journal(`kasa --host ${config.host} off`);
+    simulatedHomelab.plugOn = false;
+    simulatedHomelab.watts = 0;
+    simulatedHomelab.powerCutCount++;
+    return success('cut');
   },
 });
 
-const sshShellRun = defineTechnique({
-  id: 'ssh_command',
-  capability: 'shell.run',
-  description: 'Esegue un comando shell deterministico sul server remoto',
-  configSchema: z.object({ host: z.string(), user: z.string() }),
+const tcpOsReachable = defineTechnique({
+  id: 'tcp_probe',
+  capability: 'os.reachable',
+  description: 'Verifica se una porta TCP (default: SSH 22 del server) risponde',
+  configSchema: z.object({}),
   async execute(ctx, input) {
-    const { command } = /** @type {{ cwd: string; command: string }} */ (input);
-    ctx.journal(`remote shell: ${command}`);
-    if (command.includes('test') && !simulatedHomelab.testsPass) {
-      return failure('error', '2 unit tests failed');
-    }
-    return success('ok', {
-      prUrl: 'https://git.example.com/demo-app/pull/42',
-      summary: 'Shell release succeeded',
-    });
+    const target = /** @type {{ host?: string; port?: number } | undefined} */ (input);
+    const host = target?.host ?? userSettings.machine.host;
+    const port = target?.port ?? userSettings.machine.sshPort;
+    ctx.journal(`tcp probe ${host}:${port}`);
+    return success(simulatedHomelab.osReachable ? 'up' : 'down', { host, port });
   },
 });
 
-// Tecnica ACP: esegue un prompt sull'agente remoto e pretende un OUTPUT STRUTTURATO
-// (non prosa libera da far re-interpretare a un secondo LLM!).
-// Se l'agente tenta di eseguire un comando in modalità default, richiama `ctx.confirm`
-// con `{ risk: 'high' }` così il channel (es. Telegram) chiede il PIN da `.env`!
-const acpAgentRun = defineTechnique({
-  id: 'agy_acp',
-  capability: 'agent.run',
-  description: 'Esegue un prompt via agy acp sul server con output strutturato e permessi HITL',
-  configSchema: z.object({
-    host: z.string(),
-    user: z.string(),
-    model: z.string().optional(),
-    effort: z.enum(['low', 'medium', 'high', 'xhigh']).default('medium'),
-  }),
-  async execute(ctx, input, config) {
-    const req = /** @type {{
-      cwd: string;
-      addDirs?: string[];
-      prompt: string;
-      requireExecConfirm?: boolean;
-    }} */ (input);
+const icmpHostPing = defineTechnique({
+  id: 'ping',
+  capability: 'host.ping',
+  description: 'Verifica se il server risponde a ping ICMP',
+  configSchema: z.object({}),
+  async execute() {
+    return success(simulatedHomelab.pingReachable ? 'up' : 'down');
+  },
+});
 
-    simulatedHomelab.lastAgentPrompt = req.prompt;
-    simulatedHomelab.lastAgentCwd = req.cwd;
-    ctx.journal(`ACP ${config.model ?? 'default'} (${config.effort}) in ${req.cwd}`);
+const sshOsIdle = defineTechnique({
+  id: 'ssh',
+  capability: 'os.idle',
+  description: 'Controlla via SSH (utente agentico) se ci sono job o sessioni attive',
+  configSchema: z.object({ user: z.string().min(1), identityFile: z.string().min(1) }),
+  async execute() {
+    return simulatedHomelab.busy
+      ? success('busy', { reason: 'active detached unit' })
+      : success('idle');
+  },
+});
 
-    // Simulazione del `session/request_permission` di `agy acp`:
-    // scatta SOLO se l'agente ha davvero bisogno di eseguire comandi o creare file!
-    if (simulatedHomelab.agentNeedsExec && req.requireExecConfirm) {
-      const cmdTitle = 'python3 analyze_metrics.py';
-      const unlocked = await ctx.confirm(
-        `Per continuare serve eseguire "${cmdTitle}". Confermi?`,
-        { risk: 'high' },
-      );
-      if (!unlocked) {
-        return failure('cancelled', 'conferma high-risk negata');
-      }
+const sshOsShutdown = defineTechnique({
+  id: 'ssh',
+  capability: 'os.shutdown',
+  description: 'Invia `sudo -n systemctl poweroff` via SSH (exit 255 = disconnect atteso)',
+  sideEffects: 'real',
+  configSchema: z.object({ user: z.string().min(1), identityFile: z.string().min(1) }),
+  async execute(ctx, _input, config) {
+    ctx.journal(
+      `spawn("ssh", ["${config.user}@${userSettings.machine.host}", "aikira-run", "poweroff"])`,
+    );
+    const code = simulatedHomelab.sshPoweroffExitCode;
+    // Exit 1 = sudoers NOPASSWD mancante -> ERRORE HARD, mai proseguire al taglio presa!
+    if (code !== 0 && code !== 255) {
+      return failure('error', `sudo -n systemctl poweroff exited with code ${code}`);
     }
+    if (simulatedHomelab.osDropsOnPoweroff) {
+      simulatedHomelab.osReachable = false;
+      simulatedHomelab.pingReachable = false;
+      simulatedHomelab.watts = 2; // standby prima del taglio AC
+    }
+    return success('sent', { exitCode: code });
+  },
+});
 
-    return success('ok', {
-      prUrl: 'https://git.example.com/demo-suite/pull/99',
-      summary: `Completato su ${req.cwd}`,
-    });
+const sshJobRun = defineTechnique({
+  id: 'ssh',
+  capability: 'job.run',
+  description: 'Esegue script (argv) o check remoto via SSH JSON envelope su stdin (zero shell)',
+  sideEffects: 'real',
+  configSchema: z.object({ user: z.string().min(1), identityFile: z.string().min(1) }),
+  async execute(ctx, input) {
+    const req = /** @type {{ cwd: string; argv: string[]; expectExit?: number }} */ (input);
+    simulatedHomelab.lastJobArgv = [...req.argv];
+    ctx.journal(`ssh stdin envelope (job) in ${req.cwd}: ${JSON.stringify(req.argv)}`);
+    const expected = req.expectExit ?? 0;
+    if (simulatedHomelab.jobExitCode !== expected) {
+      return failure('error', `command exited ${simulatedHomelab.jobExitCode} (expected ${expected})`);
+    }
+    return success('ok', { exitCode: simulatedHomelab.jobExitCode });
+  },
+});
+
+const sshAgentRun = defineTechnique({
+  id: 'ssh',
+  capability: 'agent.run',
+  description: 'Invia un prompt verbatim via JSON envelope su stdin al wrapper remoto',
+  sideEffects: 'real',
+  configSchema: z.object({ user: z.string().min(1), identityFile: z.string().min(1) }),
+  async execute(ctx, input) {
+    const req = /** @type {{ cwd: string; agent: string; prompt: string }} */ (input);
+    simulatedHomelab.lastAgentCwd = req.cwd;
+    simulatedHomelab.lastAgentPrompt = req.prompt;
+    ctx.journal(`ssh stdin envelope (agent=${req.agent}) in ${req.cwd} (${req.prompt.length} chars verbatim)`);
+    return success('ok', { summary: `Agente ${req.agent} completato su ${req.cwd}` });
+  },
+});
+
+const httpVerifier = defineTechnique({
+  id: 'http_check',
+  capability: 'check.http',
+  description: 'Verifica HTTP indipendente dall agente',
+  configSchema: z.object({}),
+  async execute(ctx, input) {
+    const req = /** @type {{ url: string; expectStatus: number }} */ (input);
+    ctx.journal(`GET ${req.url} (expect ${req.expectStatus})`);
+    if (!simulatedHomelab.httpHealthy) {
+      return failure('error', `HTTP check failed for ${req.url}: status 503`);
+    }
+    return success('passed');
   },
 });
 
 export const techniques = [
   telegramSend,
   emailSend,
-  gpioMachineState,
-  smartPlugMachineState,
-  sshMachineState,
-  sshMachineLoad,
-  gpioPowerOn,
-  smartPlugPowerOn,
-  sshPowerOff,
-  gpioPowerOff,
-  sshShellRun,
-  acpAgentRun,
+  kasaPowerRead,
+  kasaPowerOn,
+  wolPowerOn,
+  kasaPowerCut,
+  tcpOsReachable,
+  icmpHostPing,
+  sshOsIdle,
+  sshOsShutdown,
+  sshJobRun,
+  sshAgentRun,
+  httpVerifier,
 ];
 
+/**
+ * Abortable delay using global `setTimeout` (respects `AbortSignal` and `vi.useFakeTimers()`).
+ * @param {number} ms
+ * @param {AbortSignal} signal
+ * @returns {Promise<void>}
+ */
+function sleep(ms, signal) {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(undefined);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve(undefined);
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 // ============================================================================
-// PARTE 3 — Azioni & Workflow (il COSA e il QUANDO/SE in codice lineare)
+// PARTE 3 — Azioni & Workflow (Scale-to-Zero con verifiche indipendenti)
 // ============================================================================
 
-export const sendMessage = defineAction({
-  id: 'sendMessage',
+const probeOsReachable = defineAction({
+  id: 'probeOsReachable',
   internal: true,
-  description: 'Invia un messaggio di notifica all utente',
-  outcomes: ['sent'],
-  inputSchema: z.object({ text: z.string().min(1) }),
-  run: (ctx, input) => ctx.perform('message.send', input),
+  description: 'Verifica se la porta SSH del server risponde',
+  requires: ['os.reachable'],
+  outcomes: ['up', 'down'],
+  run: (ctx) => ctx.perform('os.reachable'),
 });
 
-export const checkMachineState = defineAction({
-  id: 'checkMachineState',
+const probeHostPing = defineAction({
+  id: 'probeHostPing',
   internal: true,
-  description: 'Controlla se homelab è acceso o spento',
+  description: 'Verifica se il server risponde a ping ICMP',
+  requires: ['host.ping'],
+  outcomes: ['up', 'down'],
+  run: (ctx) => ctx.perform('host.ping'),
+});
+
+const probePowerRead = defineAction({
+  id: 'probePowerRead',
+  internal: true,
+  description: 'Legge stato/consumo dalla presa smart',
+  requires: ['power.read'],
   outcomes: ['on', 'off'],
-  run: (ctx) => ctx.perform('machine.state'),
+  run: (ctx) => ctx.perform('power.read'),
 });
 
-export const checkMachineBusyness = defineAction({
-  id: 'checkMachineBusyness',
+const probeOsIdle = defineAction({
+  id: 'probeOsIdle',
   internal: true,
-  description: 'Controlla se homelab è libero (idle) o sta eseguendo lavori (busy)',
+  description: 'Verifica che non ci siano job attivi sul server',
+  requires: ['os.idle'],
   outcomes: ['idle', 'busy'],
-  run: (ctx) => ctx.perform('machine.load'),
+  run: (ctx) => ctx.perform('os.idle'),
 });
 
-export const wakeMainMachine = defineAction({
-  id: 'wakeMainMachine',
+export const wakeMachine = defineAction({
+  id: 'wakeMachine',
   label: 'POWER ON',
-  timeoutMs: 120_000,
-  description: 'Accende homelab se spento e verifica che sia davvero acceso',
+  timeoutMs: userSettings.machine.bootTimeoutMs + 15_000,
+  description: 'Accende il server (Tapo kasa, fallback WoL) e verifica raggiungibilità SSH',
+  requires: ['os.reachable', 'power.on'],
   outcomes: ['on', 'already_on'],
   async run(ctx) {
     return ctx.withLock('homelab-power', async () => {
-      const state = await ctx.run(checkMachineState);
-      if (!state.ok) return ctx.notify(state);
-      if (state.outcome === 'on') return ctx.notify(success('already_on'));
+      const reachable = await ctx.run(probeOsReachable);
+      if (!reachable.ok) return ctx.notify(reachable);
+      if (reachable.outcome === 'up') return ctx.notify(success('already_on'));
 
-      const started = await ctx.perform('power.on');
-      if (!started.ok) return ctx.notify(started);
+      const powered = await ctx.perform('power.on');
+      if (!powered.ok) return ctx.notify(powered);
 
-      const ready = await ctx.expect(checkMachineState, 'on', {
-        everyMs: 10_000,
-        timeoutMs: 100_000,
+      const ready = await ctx.expect(probeOsReachable, 'up', {
+        everyMs: 5_000,
+        timeoutMs: userSettings.machine.bootTimeoutMs,
       });
       return ctx.notify(ready.ok ? success('on') : ready);
     });
   },
 });
 
-export const shutdownMainMachine = defineAction({
-  id: 'shutdownMainMachine',
+/**
+ * Internal verified shutdown (hidden from LLM toolSchemas so an LLM can NEVER
+ * invoke unconfirmed shutdown via a forged `askConfirm: false` parameter).
+ */
+export const shutdownVerified = defineAction({
+  id: 'shutdownVerified',
+  internal: true,
   label: 'POWER OFF',
   timeoutMs: 120_000,
-  description: 'Spegne homelab solo se è acceso, libero (idle) e confermato',
-  outcomes: ['off', 'already_off', 'busy'],
-  inputSchema: z.object({ askConfirm: z.boolean().default(true) }).default({ askConfirm: true }),
-  async run(ctx, { askConfirm }) {
+  description: 'Spegnimento OS verificato + taglio AC (uso interno da workflow autenticati)',
+  requires: ['os.reachable', 'os.idle', 'os.shutdown', 'host.ping', 'power.read', 'power.cut'],
+  outcomes: ['off', 'already_off', 'busy', 'unverified'],
+  async run(ctx) {
     return ctx.withLock('homelab-power', async () => {
-      const state = await ctx.run(checkMachineState);
-      if (!state.ok) return ctx.notify(state);
-      if (state.outcome === 'off') return ctx.notify(success('already_off'));
+      const power = await ctx.run(probePowerRead);
+      if (!power.ok) return power;
+      const plugOn = Boolean(power.data?.plugOn);
+      const hasEnergy = typeof power.data?.watts === 'number';
+      if (!plugOn) return success('already_off');
 
-      const idle = await ctx.expect(checkMachineBusyness, 'idle', {
-        everyMs: 10_000,
-        timeoutMs: 120_000,
-      });
-      if (!idle.ok) return ctx.notify(failure('busy', idle.detail ?? 'server busy'));
+      const reachable = await ctx.run(probeOsReachable);
+      if (!reachable.ok) return reachable;
 
-      if (askConfirm && !(await ctx.confirm('Spengo homelab?', { risk: 'normal' }))) {
-        return ctx.notify(failure('cancelled', 'rifiutato dall utente'));
+      if (reachable.outcome === 'up') {
+        const idle = await ctx.run(probeOsIdle);
+        if (!idle.ok) return idle;
+        if (idle.outcome !== 'idle') {
+          return failure('busy', String(idle.data?.reason ?? 'server busy'));
+        }
+
+        // 1. OS poweroff (`sudo -n systemctl poweroff`; exit 255 = disconnect atteso)
+        const sent = await ctx.perform('os.shutdown');
+        if (!sent.ok) return sent;
       }
 
-      const turnedOff = await ctx.perform('power.off');
-      if (!turnedOff.ok) return ctx.notify(turnedOff);
+      // 2. Verifica OS spento: se la presa supporta energy, i Watt sotto soglia bastano;
+      //    altrimenti (es. Tapo P100) TCP:22 down + ping down + margine di sicurezza.
+      const sshDown = await ctx.expect(probeOsReachable, 'down', {
+        everyMs: 3_000,
+        timeoutMs: 60_000,
+      });
+      if (!sshDown.ok) {
+        return failure('unverified', 'porta SSH 22 ancora aperta dopo poweroff');
+      }
 
-      const verified = await ctx.expect(checkMachineState, 'off', {
+      const pingDown = await ctx.expect(probeHostPing, 'down', {
         everyMs: 3_000,
         timeoutMs: 30_000,
       });
-      return ctx.notify(verified.ok ? success('off') : verified);
+      if (!pingDown.ok) {
+        return failure('unverified', 'ping ancora attivo dopo poweroff');
+      }
+
+      if (hasEnergy) {
+        const wattsOff = await ctx.expect(probePowerRead, 'off', {
+          everyMs: 3_000,
+          timeoutMs: 30_000,
+        });
+        if (!wattsOff.ok) {
+          return failure('unverified', 'consumo presa ancora sopra soglia standby');
+        }
+      } else {
+        await sleep(userSettings.machine.shutdownMarginMs, ctx.signal);
+      }
+
+      // 3. Solo ora si taglia la corrente sulla presa Tapo
+      const cut = await ctx.perform('power.cut');
+      return cut.ok ? success('off') : cut;
     });
   },
 });
 
-// ============================================================================
-// WORKFLOW 1 — releaseProject (supporta sia progetti 'agent' sia 'shell')
-// Usa un enum Zod chiuso per `extras` (mai keyword matching fragile!)
-// ============================================================================
+/**
+ * Public user/LLM-facing shutdown action: takes NO input parameters and ALWAYS
+ * requires explicit human confirmation (prevents prompt-injected confirmation bypass).
+ */
+export const shutdownMachine = defineAction({
+  id: 'shutdownMachine',
+  label: 'POWER OFF',
+  timeoutMs: 150_000,
+  description: 'Chiede conferma esplicita, spegne il server in modo verificato e taglia la presa AC',
+  requires: ['os.reachable', 'os.idle', 'os.shutdown', 'host.ping', 'power.read', 'power.cut'],
+  outcomes: ['off', 'already_off', 'busy', 'unverified'],
+  async run(ctx) {
+    const approved = await ctx.confirm('Spengo homelab e stacco la presa?', { risk: 'normal' });
+    if (!approved) {
+      return ctx.notify(failure('cancelled', 'rifiutato dall utente'));
+    }
+    const res = await ctx.run(shutdownVerified);
+    return ctx.notify(res);
+  },
+});
 
 const projectIds = /** @type {[string, ...string[]]} */ (Object.keys(userSettings.projects));
 
-export const releaseProject = defineAction({
-  id: 'releaseProject',
-  label: 'RELEASE',
-  timeoutMs: 15 * 60_000,
-  description: 'Accende homelab se spento, rilascia un progetto (via agente o shell), poi rispegne se acceso da noi',
-  outcomes: ['released'],
-  inputSchema: z.object({
+export const runJob = defineAction({
+  id: 'runJob',
+  label: 'RUN JOB',
+  timeoutMs: 25 * 60_000,
+  description: 'Accende il server se spento, esegue un job dichiarato, esegue verifiche indipendenti, poi ripristina alimentazione solo se tutto è verde',
+  requires: ['power.read', 'os.reachable', 'power.on', 'job.run', 'agent.run', 'check.http'],
+  outcomes: ['succeeded', 'verify_failed'],
+  inputSchema: z.strictObject({
     project: z.enum(projectIds),
-    // Whitelist chiusa: l'LLM capisce italiano e negazioni ("NON il crawler"), ma può scegliere solo valori leciti
-    extras: z.array(z.enum(['crawler'])).default([]),
+    job: z.string().min(1),
   }),
-  async run(ctx, { project, extras }) {
-    const proj = userSettings.projects[/** @type {keyof typeof userSettings.projects} */ (project)];
-    const meta = { project: proj.name };
+  async run(ctx, { project, job }) {
+    const proj = userSettings.projects[project];
+    const jobCfg = proj?.jobs[job];
+    if (!proj || !jobCfg) {
+      return ctx.notify(failure('error', `Unknown job "${project}/${job}"`));
+    }
+    const meta = { project: proj.name, job };
 
     return ctx.withLock('homelab-power', async () => {
-      // 1. Accendi se spento
-      const state = await ctx.run(checkMachineState);
-      if (!state.ok) return ctx.notify({ ...state, data: meta });
+      // Source of truth per "l'abbiamo acceso noi": `power.read` (non un probe TCP volatile)
+      const powerBefore = await ctx.run(probePowerRead);
+      if (!powerBefore.ok) return ctx.notify({ ...powerBefore, data: meta });
+      const wasOff = powerBefore.outcome === 'off';
 
-      const weTurnedItOn = state.outcome === 'off';
-      if (weTurnedItOn) {
+      if (wasOff) {
         ctx.setLabel('WAKING');
-        const woke = await ctx.run(wakeMainMachine);
+        const woke = await ctx.run(wakeMachine);
         if (!woke.ok) return ctx.notify({ ...woke, data: meta });
       }
 
-      // 2. Esegui il rilascio (ramo `agent` via ACP oppure ramo `shell` deterministico)
-      let published;
-      const releaseCfg = proj.release;
+      // 1. Esecuzione job (script argv oppure agent)
+      ctx.setLabel(jobCfg.label);
+      const ran =
+        jobCfg.run.kind === 'script'
+          ? await ctx.perform('job.run', { cwd: proj.cwd, argv: jobCfg.run.argv })
+          : await ctx.perform('agent.run', {
+              cwd: proj.cwd,
+              agent: jobCfg.run.agent,
+              prompt: jobCfg.run.prompt,
+            });
+      // Fallimento job -> lascia il server ACCESO per il debug!
+      if (!ran.ok) return ctx.notify({ ...ran, data: meta });
 
-      if (releaseCfg.kind === 'agent') {
-        ctx.setLabel('AGENT RELEASE');
-        const extraLines = extras
-          .map((key) => releaseCfg.allowedExtras[key])
-          .filter(Boolean);
-        const prompt = [releaseCfg.basePrompt, ...extraLines].join(' ');
+      // 2. Verifiche indipendenti obbligatorie (l'exit code del job/agente NON basta)
+      ctx.setLabel('VERIFYING');
+      for (const check of jobCfg.verify) {
+        let passed = false;
+        let failDetail = '';
 
-        published = await ctx.perform('agent.run', {
-          cwd: proj.cwd,
-          addDirs: proj.addDirs,
-          prompt,
-        });
-        // Se fallisce -> ritorna subito e lascia homelab ACCESO per il debug!
-        if (!published.ok) return ctx.notify({ ...published, data: meta });
-      } else {
-        ctx.setLabel('TESTING');
-        const tests = await ctx.perform('shell.run', {
-          cwd: proj.cwd,
-          command: releaseCfg.testCmd,
-        });
-        if (!tests.ok) {
-          const proceed = await ctx.confirm(`Test falliti su ${proj.name}. Continuo comunque?`);
-          if (!proceed) {
-            return ctx.notify({ ...failure('cancelled', tests.detail ?? 'tests failed'), data: meta });
-          }
+        if (check.kind === 'http') {
+          const res = await ctx.perform('check.http', check);
+          passed = res.ok;
+          failDetail = res.detail ?? res.outcome;
+        } else if (check.kind === 'remote_command') {
+          const res = await ctx.perform('job.run', {
+            cwd: proj.cwd,
+            argv: check.argv,
+            expectExit: check.expectExit,
+          });
+          passed = res.ok;
+          failDetail = res.detail ?? res.outcome;
+        } else {
+          // TCP verifier: MUST check `outcome === 'up'` explicitly (probe returns ok:true for 'down')
+          const res = await ctx.perform('os.reachable', { host: check.host, port: check.port });
+          passed = res.ok && res.outcome === 'up';
+          failDetail = res.detail ?? `${check.host}:${check.port} is ${res.outcome}`;
         }
 
-        ctx.setLabel('RELEASING');
-        published = await ctx.perform('shell.run', {
-          cwd: proj.cwd,
-          command: releaseCfg.publishCmd,
-        });
-        if (!published.ok) return ctx.notify({ ...published, data: meta });
+        if (!passed) {
+          return ctx.notify({
+            ...failure('verify_failed', `${check.kind} check failed: ${failDetail}`),
+            data: meta,
+          });
+        }
       }
 
-      // 3. Spegni SOLO se l abbiamo acceso noi, il rilascio è andato a buon fine ed è idle
-      if (weTurnedItOn && proj.release.shutdownAfter) {
+      // 3. Spegni SOLO se acceso da noi, afterSuccess === 'restore' e TUTTE le verifiche sono passate
+      if (wasOff && jobCfg.afterSuccess === 'restore') {
         ctx.setLabel('SHUTDOWN');
-        const off = await ctx.run(shutdownMainMachine, { askConfirm: false });
+        const off = await ctx.run(shutdownVerified);
         if (!off.ok) {
-          ctx.journal(`Homelab lasciato acceso dopo il rilascio: ${off.outcome}`);
+          ctx.journal(`Homelab lasciato acceso dopo il job: ${off.outcome}`);
         }
       }
 
-      return ctx.notify(
-        success('released', { ...meta, prUrl: published.data?.prUrl ?? '' }),
-      );
+      return ctx.notify(success('succeeded', meta));
     });
   },
 });
 
-// ============================================================================
-// WORKFLOW 2 — askServer (domanda/analisi verbatim sul server + PIN on-demand!)
-// Se `agy acp` legge solo file -> nessun PIN; al primo tentativo di eseguire
-// comandi/script chiede il PIN una volta sola per sbloccare la sessione.
-// ============================================================================
+const DIRECT_PROMPT_PREFIXES = ['ask', 'chiedi'];
 
 export const askServer = defineAction({
   id: 'askServer',
   label: 'ASK SERVER',
-  timeoutMs: 10 * 60_000,
-  description: 'Inoltra una domanda verbatim all agente sul server (con PIN se deve eseguire comandi)',
+  timeoutMs: 15 * 60_000,
+  description: 'Inoltra un prompt libero verbatim dal messaggio originale Telegram (con conferma high-risk up-front)',
+  requires: ['power.read', 'os.reachable', 'power.on', 'agent.run'],
   outcomes: ['answered'],
-  inputSchema: z.object({
-    prompt: z.string().min(1),
+  // Nessun campo `prompt` esposto all'LLM: un prompt inventato dall'LLM fallisce la validazione `strictObject`!
+  inputSchema: z.strictObject({
     project: z.enum(projectIds).optional(),
-  }),
-  async run(ctx, { prompt, project }) {
-    const proj = project
-      ? userSettings.projects[/** @type {keyof typeof userSettings.projects} */ (project)]
-      : undefined;
-    const cwd = proj ? proj.cwd : userSettings.workspaceRoot;
-    const addDirs = proj ? proj.addDirs : [];
+  }).default({}),
+  async run(ctx, { project }) {
+    // 1. Estrazione deterministica dal MESSAGGIO ORIGINALE (mai da testo generato dall'LLM), PRIMA di accendere
+    const parsed = parseDirectPrompt(ctx.meta.rawMessage ?? '', DIRECT_PROMPT_PREFIXES);
+    if (!parsed) {
+      return ctx.notify(
+        failure('error', `Prefisso diretto mancante o prompt vuoto (attesi: ${DIRECT_PROMPT_PREFIXES.join(', ')})`),
+      );
+    }
+
+    // 2. Step-up confirmation (TOTP/PIN) up-front prima di accendere o inviare qualsiasi cosa
+    const approved = await ctx.confirm(
+      `Confermi l'invio del prompt diretto (${parsed.prefix}:) al server?`,
+      { risk: 'high' },
+    );
+    if (!approved) {
+      return ctx.notify(failure('cancelled', 'conferma high-risk negata'));
+    }
+
+    const proj = project ? userSettings.projects[project] : undefined;
+    const cwd = proj ? proj.cwd : '/srv/workspace';
 
     return ctx.withLock('homelab-power', async () => {
-      const state = await ctx.run(checkMachineState);
-      if (!state.ok) return ctx.notify(state);
+      const powerBefore = await ctx.run(probePowerRead);
+      if (!powerBefore.ok) return ctx.notify(powerBefore);
+      const wasOff = powerBefore.outcome === 'off';
 
-      const weTurnedItOn = state.outcome === 'off';
-      if (weTurnedItOn) {
+      if (wasOff) {
         ctx.setLabel('WAKING');
-        const woke = await ctx.run(wakeMainMachine);
+        const woke = await ctx.run(wakeMachine);
         if (!woke.ok) return ctx.notify(woke);
       }
 
-      ctx.setLabel('ANALYZING');
+      ctx.setLabel('AGENT');
       const answer = await ctx.perform('agent.run', {
         cwd,
-        addDirs,
-        prompt,
-        // Dati puri (JSON-serializzabili): la tecnica usa `ctx.confirm(..., { risk: 'high' })`
-        requireExecConfirm: true,
+        agent: 'agy',
+        prompt: parsed.prompt,
       });
       if (!answer.ok) {
-        // On explicit user denial (nothing broken to debug), shut down if we woke homelab.
-        if (weTurnedItOn && answer.outcome === 'cancelled') {
-          ctx.setLabel('SHUTDOWN');
-          const off = await ctx.run(shutdownMainMachine, { askConfirm: false });
-          if (!off.ok) ctx.journal(`Homelab lasciato acceso: ${off.outcome}`);
-        }
+        // Su errore lascia acceso per debug
         return ctx.notify(answer);
       }
 
-      if (weTurnedItOn) {
+      // Prompt libero = non verificabile oggettivamente -> shutdown solo dopo idle-check (ADR-005)
+      if (wasOff) {
         ctx.setLabel('SHUTDOWN');
-        const off = await ctx.run(shutdownMainMachine, { askConfirm: false });
+        const off = await ctx.run(shutdownVerified);
         if (!off.ok) ctx.journal(`Homelab lasciato acceso: ${off.outcome}`);
       }
 
@@ -615,11 +642,13 @@ export const askServer = defineAction({
 });
 
 export const actions = [
-  sendMessage,
-  checkMachineState,
-  checkMachineBusyness,
-  wakeMainMachine,
-  shutdownMainMachine,
-  releaseProject,
+  probeOsReachable,
+  probeHostPing,
+  probePowerRead,
+  probeOsIdle,
+  shutdownVerified,
+  wakeMachine,
+  shutdownMachine,
+  runJob,
   askServer,
 ];

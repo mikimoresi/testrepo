@@ -8,8 +8,18 @@ import {
   defineTechnique,
   failure,
   success,
-  type ConfirmRisk,
+  type ConfirmRequest,
+  type RunMeta,
 } from '../../src/runtime/workflow.js';
+
+const TEST_META: RunMeta = {
+  channel: 'test',
+  principalId: '123456',
+  conversationId: 'chat-1',
+  messageId: 'msg-1',
+  rawMessage: 'ask: check logs',
+  receivedAtMs: 1_700_000_000_000,
+};
 
 describe('WorkflowRuntime Micro-Kernel', () => {
   afterEach(() => {
@@ -46,6 +56,7 @@ describe('WorkflowRuntime Micro-Kernel', () => {
       id: 'send',
       description: 'Send payload',
       label: 'SEND',
+      requires: ['transport.send'],
       outcomes: ['sent'],
       run: (ctx) => ctx.perform('transport.send'),
     });
@@ -71,21 +82,82 @@ describe('WorkflowRuntime Micro-Kernel', () => {
       },
     });
 
-    const first = await runtime.run('send');
+    const first = await runtime.run('send', undefined, TEST_META);
     expect(first.result).toEqual({ ok: true, outcome: 'sent', data: { via: 'backup' } });
     expect(calls).toEqual(['primary:2', 'backup:fallback.local']);
     expect(busEvents).toEqual(['start:send:SEND', 'end:send:true']);
 
     // Second run tries strict configured order again (no hidden technique cooldown)
     calls.length = 0;
-    const second = await runtime.run('send');
+    const second = await runtime.run('send', undefined, TEST_META);
     expect(second.result.ok).toBe(true);
     expect(calls).toEqual(['primary:2', 'backup:fallback.local']);
   });
 
-  it('exposes TechniqueContext.confirm with risk and stops failover immediately on cancelled', async () => {
+  it('validates Action.requires at boot and freezes/propagates RunMeta to child runs', async () => {
+    const missingCapAction = defineAction({
+      id: 'needsPlug',
+      description: 'Requires power.cut',
+      requires: ['power.cut'],
+      outcomes: ['ok'],
+      run: async () => success('ok'),
+    });
+
+    expect(
+      () =>
+        new WorkflowRuntime({
+          techniques: [],
+          actions: [missingCapAction],
+          bus: new TypedEventBus<EdgeEvents>(),
+          settings: {},
+        }),
+    ).toThrow(/requires capability "power\.cut"/i);
+
+    let childMeta: RunMeta | undefined;
+    const child = defineAction({
+      id: 'child',
+      description: 'Reads meta',
+      outcomes: ['ok'],
+      run: async (ctx) => {
+        childMeta = ctx.meta;
+        expect(Object.isFrozen(ctx.meta)).toBe(true);
+        return success('ok');
+      },
+    });
+
+    const parent = defineAction({
+      id: 'parent',
+      description: 'Calls child',
+      outcomes: ['ok'],
+      run: (ctx) => ctx.run(child),
+    });
+
+    const runtime = new WorkflowRuntime({
+      techniques: [],
+      actions: [child, parent],
+      bus: new TypedEventBus<EdgeEvents>(),
+      settings: {},
+    });
+
+    const mutableMeta: { channel: string; principalId: string; rawMessage?: string; receivedAtMs: number } = {
+      channel: 'telegram',
+      principalId: '42',
+      rawMessage: 'ask: original',
+      receivedAtMs: 1_700_000_000_000,
+    };
+    const promise = runtime.run('parent', undefined, mutableMeta);
+    // Mutating caller's object after run() cannot alter the frozen copy seen by actions
+    mutableMeta.rawMessage = 'tampered';
+
+    const report = await promise;
+    expect(report.result.ok).toBe(true);
+    expect(childMeta?.rawMessage).toBe('ask: original');
+    expect(childMeta?.principalId).toBe('42');
+  });
+
+  it('passes ConfirmRequest (with risk + meta) to confirmPort and stops failover on cancelled', async () => {
     const calls: string[] = [];
-    const confirmCalls: Array<{ question: string; actionId: string; risk: ConfirmRisk }> = [];
+    const confirmCalls: ConfirmRequest[] = [];
 
     const primary = defineTechnique({
       id: 'primary',
@@ -122,8 +194,8 @@ describe('WorkflowRuntime Micro-Kernel', () => {
       techniques: [primary, backup],
       actions: [runCmd],
       bus: new TypedEventBus<EdgeEvents>(),
-      confirm: async (question, actionId, risk) => {
-        confirmCalls.push({ question, actionId, risk });
+      confirm: async (request) => {
+        confirmCalls.push(request);
         return false;
       },
       settings: {
@@ -132,11 +204,16 @@ describe('WorkflowRuntime Micro-Kernel', () => {
       },
     });
 
-    const report = await runtime.run('runCmd');
+    const report = await runtime.run('runCmd', undefined, TEST_META);
     expect(report.result).toEqual({ ok: false, outcome: 'cancelled', detail: 'user said no' });
     expect(calls).toEqual(['primary']);
     expect(confirmCalls).toEqual([
-      { question: 'Run destructive command?', actionId: 'runCmd', risk: 'high' },
+      {
+        question: 'Run destructive command?',
+        actionId: 'runCmd',
+        risk: 'high',
+        meta: TEST_META,
+      },
     ]);
   });
 
@@ -176,7 +253,7 @@ describe('WorkflowRuntime Micro-Kernel', () => {
 
     // Internal actions are hidden from listActions() and toolSchemas(), but still executable via run()
     expect(runtime.listActions().map((a) => a.id)).toEqual(['ping', 'deploy']);
-    expect((await runtime.run('internalHelper')).result.ok).toBe(true);
+    expect((await runtime.run('internalHelper', undefined, TEST_META)).result.ok).toBe(true);
 
     const schemas = runtime.toolSchemas();
     expect(schemas).toHaveLength(2);
@@ -230,9 +307,20 @@ describe('WorkflowRuntime Micro-Kernel', () => {
     expect(() => dateRuntime.toolSchemas()).toThrow(/Action "dateTool"/);
   });
 
-  it('turns a late confirm approval into false after action timeout/abort', async () => {
+  it('turns a late confirm approval into false after action timeout/abort and skips child runs on aborted signal', async () => {
     let resolvePrompt!: (approved: boolean) => void;
     let observedApproval: boolean | undefined;
+    let childStarted = false;
+
+    const child = defineAction({
+      id: 'neverStarts',
+      description: 'Must not start when parent signal is already aborted',
+      outcomes: ['ok'],
+      run: async () => {
+        childStarted = true;
+        return success('ok');
+      },
+    });
 
     const gatedTech = defineTechnique({
       id: 'gated',
@@ -250,12 +338,16 @@ describe('WorkflowRuntime Micro-Kernel', () => {
       description: 'Times out before user replies',
       timeoutMs: 25,
       outcomes: ['ran'],
-      run: (ctx) => ctx.perform('exec.run'),
+      async run(ctx) {
+        const res = await ctx.perform('exec.run');
+        await ctx.run(child);
+        return res;
+      },
     });
 
     const runtime = new WorkflowRuntime({
       techniques: [gatedTech],
-      actions: [slowAction],
+      actions: [child, slowAction],
       bus: new TypedEventBus<EdgeEvents>(),
       confirm: () =>
         new Promise<boolean>((resolve) => {
@@ -267,14 +359,15 @@ describe('WorkflowRuntime Micro-Kernel', () => {
       },
     });
 
-    const report = await runtime.run('slowAction');
+    const report = await runtime.run('slowAction', undefined, TEST_META);
     expect(report.result.outcome).toBe('timeout');
 
-    // User approves late, AFTER timeout already aborted the action -> technique MUST see false
+    // User approves late, AFTER timeout already aborted the action -> technique MUST see false, child MUST NOT run
     resolvePrompt(true);
     await Promise.resolve();
     await Promise.resolve();
     expect(observedApproval).toBe(false);
+    expect(childStarted).toBe(false);
   });
 
   it('polls with expect() until desired outcome or timeout using fake timers', async () => {
@@ -305,7 +398,7 @@ describe('WorkflowRuntime Micro-Kernel', () => {
       settings: {},
     });
 
-    const promise = runtime.run('waitReady');
+    const promise = runtime.run('waitReady', undefined, TEST_META);
     await vi.advanceTimersByTimeAsync(2_000);
     const report = await promise;
 
@@ -351,10 +444,10 @@ describe('WorkflowRuntime Micro-Kernel', () => {
       settings: {},
     });
 
-    const parentPromise = runtime.run('parent');
+    const parentPromise = runtime.run('parent', undefined, TEST_META);
     // Flush microtasks so parent holds the lock and enters child re-entrantly
     await Promise.resolve();
-    const rivalReport = await runtime.run('rival');
+    const rivalReport = await runtime.run('rival', undefined, TEST_META);
     expect(rivalReport.result.ok).toBe(false);
     expect(rivalReport.result.outcome).toBe('locked');
 
@@ -409,7 +502,7 @@ describe('WorkflowRuntime Micro-Kernel', () => {
       },
     });
 
-    const denied = await safeRuntime.run('outer');
+    const denied = await safeRuntime.run('outer', undefined, TEST_META);
     expect(denied.result.outcome).toBe('cancelled');
     expect(sentMessages).toEqual(['Stopped: denied by default']);
 
@@ -429,7 +522,7 @@ describe('WorkflowRuntime Micro-Kernel', () => {
       },
     });
 
-    const ok = await approvedRuntime.run('outer');
+    const ok = await approvedRuntime.run('outer', undefined, TEST_META);
     expect(ok.result.outcome).toBe('done');
     expect(sentMessages).toEqual(['All good']);
     expect(ok.journal.some((j) => j.message.includes('nested notify suppressed'))).toBe(true);
@@ -456,7 +549,7 @@ describe('WorkflowRuntime Micro-Kernel', () => {
       settings: {},
     });
 
-    const report = await runtime.run('buggy');
+    const report = await runtime.run('buggy', undefined, TEST_META);
     expect(report.result.ok).toBe(false);
     expect(report.result.outcome).toBe('error');
     expect(errors).toHaveLength(1);

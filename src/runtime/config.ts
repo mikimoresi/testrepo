@@ -9,9 +9,9 @@ import {
 
 /**
  * Pure Kernel configuration (100% domain-agnostic & LLM-provider-agnostic).
- * Covers universal edge-companion concerns: display driver, simulator,
- * messaging channel, multi-model routing/failover, memory limits, and enabled Tool Packs.
- * Pack-specific config (e.g. Homelab SSH/GPIO) lives inside `src/packs/<pack>/config.ts`.
+ * Covers process/boot flags and secrets only: display driver, simulator,
+ * messaging channel, multi-model routing/failover, memory limits, and settings path.
+ * User infrastructure & job data live in the unified `config/aikira.json` file.
  */
 
 const allowedUserIdsSchema = z
@@ -35,45 +35,49 @@ const allowedUserIdsSchema = z
     return ids;
   });
 
-const enabledPacksSchema = z
-  .string()
-  .default('homelab,pi-health')
-  .transform((raw) =>
-    raw
-      .split(',')
-      .map((s) => s.trim())
-      .filter((s) => s.length > 0),
-  );
+const kernelEnvSchema = z
+  .object({
+    DISPLAY_DRIVER: z.enum(['none', 'web', 'ssd1327']).default('none'),
+    ALLOW_REAL_HARDWARE: boolEnvSchema,
+    AIKIRA_CONFIG_PATH: z.string().min(1).default('config/aikira.json'),
 
-const kernelEnvSchema = z.object({
-  DISPLAY_DRIVER: z.enum(['web', 'ssd1327']).default('web'),
-  ALLOW_REAL_HARDWARE: boolEnvSchema,
-  ENABLED_PACKS: enabledPacksSchema,
+    SIM_HOST: z.string().default('0.0.0.0'),
+    SIM_PORT: z.coerce.number().int().min(1).max(65535).default(8080),
 
-  SIM_HOST: z.string().default('0.0.0.0'),
-  SIM_PORT: z.coerce.number().int().min(1).max(65535).default(8080),
+    BAKED_ASSETS_DIR: z.string().default('assets/baked'),
+    AWAKE_IDLE_TIMEOUT_MS: z.coerce.number().int().min(1_000).default(300_000),
+    SLEEP_HOURLY_ANIM_MS: z.coerce.number().int().min(500).default(5_000),
 
-  BAKED_ASSETS_DIR: z.string().default('assets/baked'),
-  AWAKE_IDLE_TIMEOUT_MS: z.coerce.number().int().min(1_000).default(300_000),
-  SLEEP_HOURLY_ANIM_MS: z.coerce.number().int().min(500).default(5_000),
+    TELEGRAM_BOT_TOKEN: z.string().optional(),
+    TELEGRAM_ALLOWED_USER_IDS: allowedUserIdsSchema,
+    TELEGRAM_MAX_MESSAGE_AGE_SEC: z.coerce.number().int().min(5).default(60),
+    CONFIRMATION_TTL_MS: z.coerce.number().int().min(5_000).default(30_000),
 
-  TELEGRAM_BOT_TOKEN: z.string().optional(),
-  TELEGRAM_ALLOWED_USER_IDS: allowedUserIdsSchema,
-  TELEGRAM_MAX_MESSAGE_AGE_SEC: z.coerce.number().int().min(5).default(60),
-  CONFIRMATION_TTL_MS: z.coerce.number().int().min(5_000).default(30_000),
-
-  MODELS_CONFIG_PATH: z.string().default('config/models.json'),
-  MODEL_FAILOVER_COOLDOWN_MS: z.coerce.number().int().min(1_000).default(60_000),
-  AGENT_MEMORY_MAX_TURNS: z.coerce.number().int().min(1).max(50).default(10),
-  AGENT_MEMORY_TTL_MS: z.coerce.number().int().min(10_000).default(1_200_000),
-  TOOL_OUTPUT_MAX_CHARS: z.coerce.number().int().min(200).max(32_000).default(4_000),
-  TOOL_DEFAULT_TIMEOUT_MS: z.coerce.number().int().min(1_000).default(180_000),
-});
+    MODELS_CONFIG_PATH: z.string().default('config/models.json'),
+    MODEL_FAILOVER_COOLDOWN_MS: z.coerce.number().int().min(1_000).default(60_000),
+    AGENT_MEMORY_MAX_TURNS: z.coerce.number().int().min(1).max(50).default(10),
+    AGENT_MEMORY_TTL_MS: z.coerce.number().int().min(10_000).default(1_200_000),
+    TOOL_OUTPUT_MAX_CHARS: z.coerce.number().int().min(200).max(32_000).default(4_000),
+    TOOL_DEFAULT_TIMEOUT_MS: z.coerce.number().int().min(1_000).default(180_000),
+  })
+  .superRefine((val, ctx) => {
+    // Fail-closed security invariant: never accept Telegram updates without an explicit allowlist.
+    if (val.TELEGRAM_BOT_TOKEN && val.TELEGRAM_ALLOWED_USER_IDS.length === 0) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['TELEGRAM_ALLOWED_USER_IDS'],
+        message:
+          'TELEGRAM_ALLOWED_USER_IDS must contain at least one numeric user ID when TELEGRAM_BOT_TOKEN is set',
+      });
+    }
+  });
 
 export interface KernelConfig {
-  displayDriver: 'web' | 'ssd1327';
+  displayDriver: 'none' | 'web' | 'ssd1327';
+  /** Safety guard: must be true to activate techniques flagged `sideEffects: 'real'`. */
   allowRealHardware: boolean;
-  enabledPacks: string[];
+  /** Path to unified declarative settings JSON (`config/aikira.json`). */
+  settingsPath: string;
   sim: { host: string; port: number };
   display: { bakedAssetsDir: string; awakeIdleTimeoutMs: number; sleepHourlyAnimMs: number };
   telegram: {
@@ -105,7 +109,7 @@ export function parseKernelConfig(
   return {
     displayDriver: parsed.DISPLAY_DRIVER,
     allowRealHardware: parsed.ALLOW_REAL_HARDWARE,
-    enabledPacks: parsed.ENABLED_PACKS,
+    settingsPath: parsed.AIKIRA_CONFIG_PATH,
     sim: { host: parsed.SIM_HOST, port: parsed.SIM_PORT },
     display: {
       bakedAssetsDir: parsed.BAKED_ASSETS_DIR,

@@ -1,0 +1,153 @@
+{
+  "machine": {
+    "name": "homelab",
+    "host": "192.0.2.10",
+    "sshPort": 22,
+    "bootTimeoutMs": 180000,
+    "shutdownMarginMs": 25000
+  },
+  "techniques": {
+    "kasa": {
+      "host": "192.0.2.20",
+      "offBelowWatts": 5
+    },
+    "wol": {
+      "mac": "00:11:22:33:44:55",
+      "broadcast": "192.0.2.255"
+    },
+    "ssh": {
+      "user": "aikira-agent",
+      "identityFile": "~/.ssh/id_ed25519_aikira"
+    },
+    "tcp_probe": {},
+    "ping": {},
+    "http_check": {},
+    "telegram": {
+      "chatId": "TELEGRAM_CHAT_ID"
+    },
+    "email": {
+      "to": "you@example.com"
+    }
+  },
+  "capabilities": {
+    "power.read": {
+      "order": ["kasa"]
+    },
+    "power.on": {
+      "order": ["kasa", "wol"]
+    },
+    "os.reachable": {
+      "order": ["tcp_probe"]
+    },
+    "host.ping": {
+      "order": ["ping"]
+    },
+    "os.idle": {
+      "order": ["ssh"]
+    },
+    "os.shutdown": {
+      "order": ["ssh"]
+    },
+    "power.cut": {
+      "order": ["kasa"]
+    },
+    "job.run": {
+      "order": ["ssh"]
+    },
+    "agent.run": {
+      "order": ["ssh"]
+    },
+    "check.http": {
+      "order": ["http_check"]
+    },
+    "message.send": {
+      "order": ["telegram", "email"]
+    }
+  },
+  "messages": {
+    "wakeMachine": {
+      "on": "Homelab acceso e raggiungibile",
+      "already_on": "Homelab era già acceso",
+      "timeout": "Impossibile accendere homelab: {detail}"
+    },
+    "shutdownMachine": {
+      "off": "Homelab spento e alimentazione staccata in sicurezza",
+      "already_off": "Homelab era già spento",
+      "busy": "Homelab è occupato, non lo spengo ({detail})",
+      "unverified": "Spegnimento OS non verificato — presa lasciata ACCESA ({detail})",
+      "cancelled": "Spegnimento annullato",
+      "timeout": "Timeout spegnimento homelab: {detail}"
+    },
+    "runJob": {
+      "succeeded": "Job {job} su {project} completato e verificato",
+      "verify_failed": "Job {job} su {project} fallito nella verifica ({detail}) — server lasciato ACCESO",
+      "cancelled": "Job {job} su {project} annullato ({detail})",
+      "error": "Job {job} su {project} fallito ({detail}) — server lasciato ACCESO"
+    },
+    "askServer": {
+      "answered": "{summary}",
+      "cancelled": "Richiesta sul server annullata ({detail})",
+      "error": "Errore dal server: {detail}"
+    }
+  },
+  "projects": {
+    "demo-app": {
+      "name": "Demo Web App",
+      "description": "Example single-repo app hosted on the home server",
+      "cwd": "/srv/workspace/demo-app",
+      "addDirs": [],
+      "jobs": {
+        "release": {
+          "description": "Run deterministic test and publish script, then verify production HTTP health",
+          "label": "RELEASE DEMO",
+          "timeoutMs": 600000,
+          "run": {
+            "kind": "script",
+            "argv": ["npm", "run", "release"]
+          },
+          "verify": [
+            {
+              "kind": "http",
+              "url": "https://example.com/health",
+              "expectStatus": 200
+            }
+          ],
+          "afterSuccess": "restore"
+        }
+      }
+    },
+    "demo-suite": {
+      "name": "Demo Suite",
+      "description": "Multi-repo platform released via agent runbook",
+      "cwd": "/srv/workspace/demo-suite",
+      "addDirs": ["/srv/workspace/demo-worker"],
+      "jobs": {
+        "prepare_release": {
+          "description": "Prepare release via remote agent, then independently verify remote git ref and health endpoint",
+          "label": "RELEASE SUITE",
+          "timeoutMs": 900000,
+          "run": {
+            "kind": "agent",
+            "agent": "agy",
+            "model": "gemini-4-hydrogen",
+            "effort": "medium",
+            "prompt": "Follow .agents/doc_driven_dev/procedures/release.md and stop immediately if any step fails."
+          },
+          "verify": [
+            {
+              "kind": "remote_command",
+              "argv": ["git", "merge-base", "--is-ancestor", "HEAD", "origin/develop"],
+              "expectExit": 0
+            },
+            {
+              "kind": "http",
+              "url": "https://example.com/api/health",
+              "expectStatus": 200
+            }
+          ],
+          "afterSuccess": "restore"
+        }
+      }
+    }
+  }
+}

@@ -7,7 +7,7 @@ import { KERNEL_OUTCOMES } from './workflow.js';
  * and the user's declarative `userSettings` overlay.
  *
  * Keeps data strictly separated from control flow:
- * - `techniques`: which transports/drivers exist in the user's setup + base params
+ * - `techniques`: which adapters/transports exist in the user's setup + base params
  * - `capabilities`: explicit execution order + per-capability param overrides
  * - `messages`: outcome-indexed notification templates per action
  */
@@ -35,6 +35,11 @@ export interface Binding {
   config: unknown;
 }
 
+export interface ResolveBindingsOptions {
+  /** Must be true to bind techniques flagged `sideEffects: 'real'` (maps to ALLOW_REAL_HARDWARE). */
+  allowRealSideEffects?: boolean;
+}
+
 /**
  * Resolves registered techniques against `userSettings` at startup (fail-fast).
  *
@@ -43,15 +48,20 @@ export interface Binding {
  * 2. A technique is active ONLY if its `id` is present in `settings.techniques`.
  * 3. If `settings.capabilities[cap]` exists, `order` selects the exact list & order.
  * 4. Otherwise, all active techniques for that capability run in registration order.
- * 5. Params merge `{ ...techniques[id], ...override[id] }` and are validated by Zod.
+ * 5. Techniques marked `sideEffects: 'real'` fail fast unless `allowRealSideEffects` is true.
+ * 6. Params merge `{ ...techniques[id], ...override[id] }` and are validated by Zod.
  */
 export function resolveBindings(
   techniques: readonly AnyTechnique[],
   settings: WorkflowSettings,
+  options: ResolveBindingsOptions = {},
 ): Map<string, Binding[]> {
+  const allowReal = options.allowRealSideEffects ?? false;
   const byCapability = new Map<string, Map<string, AnyTechnique>>();
+  const registeredTechIds = new Set<string>();
 
   for (const tech of techniques) {
+    registeredTechIds.add(tech.id);
     let bucket = byCapability.get(tech.capability);
     if (!bucket) {
       bucket = new Map();
@@ -61,6 +71,15 @@ export function resolveBindings(
       throw new Error(`Duplicate technique "${tech.id}" registered for capability "${tech.capability}"`);
     }
     bucket.set(tech.id, tech);
+  }
+
+  // Catch typos where settings configure a technique ID that no registered technique provides
+  for (const techId of Object.keys(settings.techniques)) {
+    if (!registeredTechIds.has(techId)) {
+      throw new Error(
+        `techniques["${techId}"]: unknown technique ID (registered: ${[...registeredTechIds].join(', ') || 'none'})`,
+      );
+    }
   }
 
   // Catch typos where settings reference a capability that no technique provides
@@ -92,6 +111,11 @@ export function resolveBindings(
       if (!(techId in settings.techniques)) {
         throw new Error(
           `capabilities["${capability}"].order: "${techId}" is not enabled in userSettings.techniques`,
+        );
+      }
+      if (technique.sideEffects === 'real' && !allowReal) {
+        throw new Error(
+          `Technique "${capability}/${techId}" has real side effects; set ALLOW_REAL_HARDWARE=true to enable it`,
         );
       }
 

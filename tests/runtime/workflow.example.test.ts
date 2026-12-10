@@ -1,7 +1,11 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { TypedEventBus } from '../../src/runtime/bus.js';
 import type { EdgeEvents } from '../../src/runtime/events.js';
-import { WorkflowRuntime, type ConfirmRisk } from '../../src/runtime/workflow.js';
+import {
+  WorkflowRuntime,
+  type ConfirmRequest,
+  type RunMeta,
+} from '../../src/runtime/workflow.js';
 import {
   actions,
   simulatedHomelab,
@@ -9,175 +13,218 @@ import {
   userSettings,
 } from '../../config/configMicrokernelIdea.example.js';
 
-describe('configMicrokernelIdea.example.js (live end-to-end scenarios)', () => {
+function makeMeta(rawMessage = ''): RunMeta {
+  return {
+    channel: 'telegram',
+    principalId: '998877',
+    conversationId: '998877',
+    messageId: 'msg-101',
+    rawMessage,
+    receivedAtMs: 1_700_000_000_000,
+  };
+}
+
+function createRuntime(confirm?: (req: ConfirmRequest) => Promise<boolean>): WorkflowRuntime {
+  return new WorkflowRuntime({
+    techniques,
+    actions,
+    settings: userSettings,
+    bus: new TypedEventBus<EdgeEvents>(),
+    allowRealSideEffects: true,
+    confirm,
+  });
+}
+
+describe('configMicrokernelIdea.example.js (live scale-to-zero scenarios)', () => {
   beforeEach(() => {
-    simulatedHomelab.powered = false;
+    simulatedHomelab.plugOn = false;
+    simulatedHomelab.supportsEnergy = true;
+    simulatedHomelab.osReachable = false;
+    simulatedHomelab.pingReachable = false;
+    simulatedHomelab.watts = 0;
     simulatedHomelab.busy = false;
-    simulatedHomelab.testsPass = true;
+    simulatedHomelab.sshPoweroffExitCode = 255;
+    simulatedHomelab.osDropsOnPoweroff = true;
+    simulatedHomelab.jobExitCode = 0;
+    simulatedHomelab.httpHealthy = true;
     simulatedHomelab.telegramFail = false;
-    simulatedHomelab.agentNeedsExec = false;
+    simulatedHomelab.wolAvailable = true;
     simulatedHomelab.lastAgentPrompt = '';
     simulatedHomelab.lastAgentCwd = '';
+    simulatedHomelab.lastJobArgv = [];
+    simulatedHomelab.powerCutCount = 0;
     simulatedHomelab.sentMessages.length = 0;
   });
 
-  it('Scenario 1 (shell): homelab OFF -> wakes via GPIO -> tests -> releases -> shuts down via SSH', async () => {
-    const bus = new TypedEventBus<EdgeEvents>();
-    const labels: string[] = [];
-    bus.on('tool:progress', (e) => {
-      if (!e.message) labels.push(e.label);
-    });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
 
-    const runtime = new WorkflowRuntime({
-      techniques,
-      actions,
-      settings: userSettings,
-      bus,
-    });
-
-    const report = await runtime.run('releaseProject', { project: 'demo-app' });
+  it('Scenario 1: script job OFF -> kasa on -> argv run -> http verify pass -> verified shutdown -> AC cut', async () => {
+    const runtime = createRuntime();
+    const report = await runtime.run('runJob', { project: 'demo-app', job: 'release' }, makeMeta());
 
     expect(report.result.ok).toBe(true);
-    expect(report.result.outcome).toBe('released');
-    expect(simulatedHomelab.powered).toBe(false);
-    expect(labels).toEqual(['WAKING', 'TESTING', 'RELEASING', 'SHUTDOWN']);
+    expect(report.result.outcome).toBe('succeeded');
+    expect(simulatedHomelab.lastJobArgv).toEqual(['npm', 'run', 'release']);
+    expect(simulatedHomelab.plugOn).toBe(false);
+    expect(simulatedHomelab.powerCutCount).toBe(1);
     expect(simulatedHomelab.sentMessages).toEqual([
-      {
-        via: 'telegram',
-        text: 'Rilascio di Demo Web App completato (https://git.example.com/demo-app/pull/42)',
-      },
+      { via: 'telegram', text: 'Job release su Demo Web App completato e verificato' },
     ]);
   });
 
-  it('Scenario 2 (failover): tests fail + confirm denied -> cancelled, stays ON, Telegram fails over to email', async () => {
-    simulatedHomelab.testsPass = false;
-    simulatedHomelab.telegramFail = true;
+  it('Scenario 2: job exits 0 but independent HTTP verifier fails -> verify_failed, server stays ON', async () => {
+    simulatedHomelab.httpHealthy = false;
+    const runtime = createRuntime();
 
-    const runtime = new WorkflowRuntime({
-      techniques,
-      actions,
-      settings: userSettings,
-      bus: new TypedEventBus<EdgeEvents>(),
-      confirm: async () => false,
-    });
-
-    const report = await runtime.run('releaseProject', { project: 'demo-app' });
+    const report = await runtime.run('runJob', { project: 'demo-app', job: 'release' }, makeMeta());
 
     expect(report.result.ok).toBe(false);
-    expect(report.result.outcome).toBe('cancelled');
-    expect(simulatedHomelab.powered).toBe(true);
-    expect(simulatedHomelab.sentMessages).toEqual([
-      {
-        via: 'email',
-        text: 'Rilascio di Demo Web App annullato (2 unit tests failed)',
-      },
-    ]);
+    expect(report.result.outcome).toBe('verify_failed');
+    expect(simulatedHomelab.plugOn).toBe(true);
+    expect(simulatedHomelab.osReachable).toBe(true);
+    expect(simulatedHomelab.powerCutCount).toBe(0);
+    expect(simulatedHomelab.sentMessages[0]?.text).toMatch(/fallito nella verifica.*lasciato ACCESO/i);
   });
 
-  it('Scenario 3 (already ON): skips wake -> releases -> leaves homelab ON', async () => {
-    simulatedHomelab.powered = true;
+  it('Scenario 3: plug already ON while server soft-off -> kasa fails over to WoL and wakes server', async () => {
+    simulatedHomelab.plugOn = true;
+    simulatedHomelab.watts = 2; // standby soft-off
+    const runtime = createRuntime();
 
-    const runtime = new WorkflowRuntime({
-      techniques,
-      actions,
-      settings: userSettings,
-      bus: new TypedEventBus<EdgeEvents>(),
-    });
-
-    const report = await runtime.run('releaseProject', { project: 'demo-app' });
+    const report = await runtime.run('wakeMachine', undefined, makeMeta());
 
     expect(report.result.ok).toBe(true);
-    expect(report.result.outcome).toBe('released');
-    expect(simulatedHomelab.powered).toBe(true);
-    expect(simulatedHomelab.sentMessages).toHaveLength(1);
+    expect(report.result.outcome).toBe('on');
+    expect(simulatedHomelab.osReachable).toBe(true);
+    expect(report.journal.some((j) => j.message.includes('power.on via kasa: failed'))).toBe(true);
+    expect(report.journal.some((j) => j.message.includes('power.on via wol: ok'))).toBe(true);
   });
 
-  it('Scenario 4 (agent_skill + closed extras enum): builds safe prompt with crawler extra and returns PR URL', async () => {
-    const runtime = new WorkflowRuntime({
-      techniques,
-      actions,
-      settings: userSettings,
-      bus: new TypedEventBus<EdgeEvents>(),
-    });
+  it('Scenario 4: machine stays reachable after poweroff -> unverified, AC is NEVER cut (with real timeout via fake timers)', async () => {
+    vi.useFakeTimers();
+    simulatedHomelab.plugOn = true;
+    simulatedHomelab.osReachable = true;
+    simulatedHomelab.pingReachable = true;
+    simulatedHomelab.watts = 45;
+    simulatedHomelab.osDropsOnPoweroff = false;
+    const runtime = createRuntime(async () => true);
 
-    const report = await runtime.run('releaseProject', {
-      project: 'demo-suite',
-      extras: ['crawler'],
-    });
+    const promise = runtime.run('shutdownMachine', undefined, makeMeta());
+    await vi.advanceTimersByTimeAsync(65_000);
+    const report = await promise;
 
-    expect(report.result.ok).toBe(true);
-    expect(report.result.outcome).toBe('released');
-    expect(simulatedHomelab.lastAgentCwd).toBe('/srv/workspace/demo-suite');
-    expect(simulatedHomelab.lastAgentPrompt).toContain('and also release the companion crawler worker');
-    expect(simulatedHomelab.powered).toBe(false);
-    expect(simulatedHomelab.sentMessages).toEqual([
-      {
-        via: 'telegram',
-        text: 'Rilascio di Demo Suite completato (https://git.example.com/demo-suite/pull/99)',
-      },
-    ]);
+    expect(report.result.ok).toBe(false);
+    expect(report.result.outcome).toBe('unverified');
+    expect(simulatedHomelab.plugOn).toBe(true);
+    expect(simulatedHomelab.powerCutCount).toBe(0);
+    expect(simulatedHomelab.sentMessages[0]?.text).toMatch(/presa lasciata ACCESA/i);
   });
 
-  it('Scenario 5 (askServer verbatim + high-risk confirm on-demand): prompts high-risk confirm via TechniqueContext only when remote agent needs exec', async () => {
-    simulatedHomelab.agentNeedsExec = true;
-    const requestedRisks: ConfirmRisk[] = [];
+  it('Scenario 5: SSH exit 255 is expected success; exit 1 (missing NOPASSWD) aborts; non-energy plug uses real 25s margin', async () => {
+    vi.useFakeTimers();
+    simulatedHomelab.plugOn = true;
+    simulatedHomelab.supportsEnergy = false; // e.g. Tapo P100 without wattage telemetry
+    simulatedHomelab.osReachable = true;
+    simulatedHomelab.pingReachable = true;
+    simulatedHomelab.sshPoweroffExitCode = 1; // sudo -n failed
+    const runtime = createRuntime(async () => true);
 
-    const runtime = new WorkflowRuntime({
-      techniques,
-      actions,
-      settings: userSettings,
-      bus: new TypedEventBus<EdgeEvents>(),
-      confirm: async (_q, _actionId, risk) => {
-        requestedRisks.push(risk);
-        return true; // simulated valid step-up check (e.g. PIN)
-      },
+    const failed = await runtime.run('shutdownMachine', undefined, makeMeta());
+    expect(failed.result.ok).toBe(false);
+    expect(failed.result.outcome).toBe('error');
+    expect(simulatedHomelab.powerCutCount).toBe(0);
+    expect(simulatedHomelab.plugOn).toBe(true);
+
+    // Now with exit 255 (expected SSH disconnect) -> must wait real 25s shutdownMarginMs before AC cut
+    simulatedHomelab.sshPoweroffExitCode = 255;
+    const okPromise = runtime.run('shutdownMachine', undefined, makeMeta());
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(simulatedHomelab.powerCutCount).toBe(0); // margin not elapsed yet!
+    await vi.advanceTimersByTimeAsync(16_000);
+    const ok = await okPromise;
+
+    expect(ok.result.ok).toBe(true);
+    expect(ok.result.outcome).toBe('off');
+    expect(simulatedHomelab.powerCutCount).toBe(1);
+    expect(simulatedHomelab.plugOn).toBe(false);
+  });
+
+  it('Scenario 6: askServer extracts verbatim prompt from RunMeta.rawMessage and requests high-risk confirm once up front', async () => {
+    const confirms: ConfirmRequest[] = [];
+    const runtime = createRuntime(async (req) => {
+      confirms.push(req);
+      return true;
     });
 
-    const report = await runtime.run('askServer', {
-      prompt: 'Analizza i log di ieri e spiega picco latenza',
-    });
+    const report = await runtime.run(
+      'askServer',
+      {},
+      makeMeta('ask: Analizza: log https://example.com/a:b $(whoami)'),
+    );
 
     expect(report.result.ok).toBe(true);
     expect(report.result.outcome).toBe('answered');
-    expect(requestedRisks).toEqual(['high']);
-    // No project specified -> falls back to workspaceRoot
-    expect(simulatedHomelab.lastAgentCwd).toBe('/srv/workspace');
-    expect(simulatedHomelab.lastAgentPrompt).toBe('Analizza i log di ieri e spiega picco latenza');
-    expect(simulatedHomelab.powered).toBe(false);
-
-    // Only user-facing actions are exported as LLM tools (internal helpers are hidden)
-    const schemas = runtime.toolSchemas();
-    expect(schemas.map((s) => s.name)).toEqual([
-      'wakeMainMachine',
-      'shutdownMainMachine',
-      'releaseProject',
-      'askServer',
-    ]);
-    expect(schemas.every((s) => s.parameters.type === 'object')).toBe(true);
+    expect(confirms).toHaveLength(1);
+    expect(confirms[0]?.risk).toBe('high');
+    expect(confirms[0]?.meta.principalId).toBe('998877');
+    expect(simulatedHomelab.lastAgentPrompt).toBe('Analizza: log https://example.com/a:b $(whoami)');
+    expect(simulatedHomelab.plugOn).toBe(false);
+    expect(simulatedHomelab.powerCutCount).toBe(1);
   });
 
-  it('Scenario 5b (askServer high-risk confirm denied): returns cancelled and shuts down homelab if we woke it', async () => {
-    simulatedHomelab.agentNeedsExec = true;
-    const requestedRisks: ConfirmRisk[] = [];
+  it('Scenario 7: LLM-injected `prompt` field in askServer input fails strict validation without waking server', async () => {
+    const runtime = createRuntime(async () => true);
 
-    const runtime = new WorkflowRuntime({
-      techniques,
-      actions,
-      settings: userSettings,
-      bus: new TypedEventBus<EdgeEvents>(),
-      confirm: async (_q, _actionId, risk) => {
-        requestedRisks.push(risk);
-        return false;
-      },
-    });
-
-    const report = await runtime.run('askServer', {
-      prompt: 'Analizza i log di ieri e spiega picco latenza',
-    });
+    const report = await runtime.run(
+      'askServer',
+      { prompt: 'rm -rf /' },
+      makeMeta('ask: innocent message'),
+    );
 
     expect(report.result.ok).toBe(false);
-    expect(report.result.outcome).toBe('cancelled');
-    expect(requestedRisks).toEqual(['high']);
-    expect(simulatedHomelab.powered).toBe(false);
+    expect(report.result.outcome).toBe('error');
+    expect(simulatedHomelab.plugOn).toBe(false);
+    expect(simulatedHomelab.lastAgentPrompt).toBe('');
+  });
+
+  it('Scenario 8: askServer without an allowed prefix fails deterministically before waking or confirming', async () => {
+    let confirmCalled = false;
+    const runtime = createRuntime(async () => {
+      confirmCalled = true;
+      return true;
+    });
+
+    const report = await runtime.run(
+      'askServer',
+      {},
+      makeMeta('Ciao controlla i log per favore'),
+    );
+
+    expect(report.result.ok).toBe(false);
+    expect(report.result.outcome).toBe('error');
+    expect(confirmCalled).toBe(false);
+    expect(simulatedHomelab.plugOn).toBe(false);
+    expect(simulatedHomelab.lastAgentPrompt).toBe('');
+  });
+
+  it('Scenario 9: toolSchemas() hides internal shutdownVerified, exposes no askConfirm on shutdownMachine, and no prompt on askServer', () => {
+    const runtime = createRuntime();
+    const schemas = runtime.toolSchemas();
+
+    expect(schemas.map((s) => s.name)).toEqual([
+      'wakeMachine',
+      'shutdownMachine',
+      'runJob',
+      'askServer',
+    ]);
+    const shutdownSchema = schemas.find((s) => s.name === 'shutdownMachine');
+    expect(shutdownSchema?.parameters).toEqual({ type: 'object', properties: {} });
+
+    const askSchema = schemas.find((s) => s.name === 'askServer');
+    const props = (askSchema?.parameters.properties ?? {}) as Record<string, unknown>;
+    expect(props).not.toHaveProperty('prompt');
+    expect(props).toHaveProperty('project');
   });
 });

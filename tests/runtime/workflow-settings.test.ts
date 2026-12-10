@@ -88,6 +88,34 @@ describe('workflow-settings (resolveBindings + validateMessages)', () => {
       techniques: { alpha: { host: 123 } },
     });
     expect(() => resolveBindings([techAlpha], invalidParams)).toThrow(/demo\.ping\/alpha/);
+
+    // Misspelled/unknown technique keys in settings.techniques must fail fast
+    const misspelledTech = workflowSettingsSchema.parse({
+      techniques: { alpha: { host: '10.0.0.1' }, wool: {} },
+    });
+    expect(() => resolveBindings([techAlpha], misspelledTech)).toThrow(/techniques\["wool"\].*unknown/i);
+  });
+
+  it('enforces allowRealSideEffects before binding techniques marked sideEffects: "real"', () => {
+    const realPlug = defineTechnique({
+      id: 'kasa',
+      capability: 'power.on',
+      description: 'Real Tapo plug',
+      sideEffects: 'real',
+      configSchema: z.object({ host: z.string() }),
+      async execute() {
+        return success('switched_on');
+      },
+    });
+
+    const settings = workflowSettingsSchema.parse({
+      techniques: { kasa: { host: '192.0.2.20' } },
+      capabilities: { 'power.on': { order: ['kasa'] } },
+    });
+
+    expect(() => resolveBindings([realPlug], settings)).toThrow(/ALLOW_REAL_HARDWARE=true/i);
+    const allowed = resolveBindings([realPlug], settings, { allowRealSideEffects: true });
+    expect(allowed.get('power.on')?.map((b) => b.techniqueId)).toEqual(['kasa']);
   });
 
   it('validates configured outcome messages against declared and kernel outcomes', () => {
